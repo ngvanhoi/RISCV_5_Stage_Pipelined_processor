@@ -1,0 +1,85 @@
+`timescale 1ns / 1ps
+
+module Pipeline_TB();
+
+reg clk;
+    reg rst_n;
+
+    // Các dây nối đến output của module top để theo dõi
+    wire [31:0] WriteDataM, ALUResultM;
+    wire        MemWriteM;
+
+    // Các biến cờ để xác nhận từng giá trị được ghi đúng
+    reg verified_val1, verified_val2, verified_val5, verified_val8, verified_val9;
+
+    // Khởi tạo module top (DUT)
+    top dut (
+        .clk(clk),
+        .rst_n(rst_n),
+        .WriteDataM(WriteDataM),
+        .ALUResultM(ALUResultM),
+        .MemWriteM(MemWriteM)
+    );
+
+    // Tạo tín hiệu clock
+    always begin
+        clk = 1'b1; #5;
+        clk = 1'b0; #5;
+    end
+
+    // Quy trình kiểm tra chính
+    initial begin
+        // 1. Reset hệ thống
+        rst_n = 1'b0;
+        verified_val1 = 0; verified_val2 = 0; verified_val5 = 0;
+        verified_val8 = 0; verified_val9 = 0;
+        #22;
+        rst_n = 1'b1;
+
+        // 2. Thêm một cơ chế timeout để tránh vòng lặp vô hạn nếu chương trình lỗi
+        fork
+            begin
+                #5000; // Chờ tối đa 500 chu kỳ
+                $display("*************************************************");
+                $display("THẤT BẠI: Testbench đã timeout! Chương trình có thể bị treo.");
+                $display("*************************************************");
+                $finish;
+            end
+        join_none
+    end
+
+    // Logic giám sát và kiểm tra
+    always @(posedge clk) begin
+        if (MemWriteM) begin // Chỉ kiểm tra khi có tín hiệu ghi bộ nhớ
+            // Theo dõi việc ghi các kết quả đã sắp xếp
+            case (ALUResultM)
+                32'h200: if (WriteDataM == 32'd1) verified_val1 <= 1;
+                32'h204: if (WriteDataM == 32'd2) verified_val2 <= 1;
+                32'h208: if (WriteDataM == 32'd5) verified_val5 <= 1;
+                32'h20C: if (WriteDataM == 32'd8) verified_val8 <= 1;
+                32'h210: if (WriteDataM == 32'd9) verified_val9 <= 1;
+
+                // Tín hiệu hoàn thành từ chương trình
+                32'h300: begin
+                    if (WriteDataM == 1) begin
+                        // Đợi một chút để các cờ được cập nhật
+                        #1; 
+                        if (verified_val1 && verified_val2 && verified_val5 && verified_val8 && verified_val9) begin
+                            $display("*******************************************************");
+                            $display("THÀNH CÔNG: Chương trình sắp xếp đã ghi đúng kết quả ra bộ nhớ!");
+                            $display("Đã xác nhận ghi các giá trị [1-5] vào địa chỉ 0x200-0x210.");
+                            $display("*******************************************************");
+                        end else begin
+                            $display("*******************************************************");
+                            $display("THẤT BẠI: Chương trình đã chạy xong nhưng kết quả ghi ra bộ nhớ bị sai!");
+                            $display("Trạng thái xác nhận (1=OK, 0=FAIL): val1=%b, val2=%b, val5=%b, val8=%b, val9=%b",
+                                      verified_val1, verified_val2, verified_val5, verified_val8, verified_val9);
+                            $display("*******************************************************");
+                        end
+                        $finish; // Kết thúc mô phỏng
+                    end
+                end
+            endcase
+        end
+    end
+endmodule
