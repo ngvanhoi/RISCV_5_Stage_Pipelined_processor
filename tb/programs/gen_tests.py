@@ -380,8 +380,130 @@ def gen_test_bubblesort() -> None:
     write_hex(OUT_DIR / "test_bubblesort.hex", p.build())
 
 
+def gen_test_uart_loopback() -> None:
+    """SiFive UART MMIO test: config div=7 (8 cyc/bit), 8N1 & 8N2 TX/RX loopback."""
+    p = Program()
+    # s0(8) = UART_BASE = 0x1000_0000
+    p.emit(LUI(8, 0x10000))
+
+    # Verify reset values: div == 433, rxdata.empty == 1 (0x8000_0000)
+    p.emit(LW(5, 8, 0x18))
+    p.check_eq(5, 433, 30)
+    p.emit(LW(5, 8, 0x04))
+    p.check_eq(5, 0x80000000, 31)
+
+    # Configure fast baudrate for sim: div = 7 (8 clks/bit), txen=1 (8N1), rxen=1
+    p.emit(ADDI(5, 0, 7))
+    p.emit(SW(5, 8, 0x18))        # div = 7
+    p.emit(ADDI(5, 0, 1))
+    p.emit(SW(5, 8, 0x08))        # txctrl = 1 (txen=1, nstop=0 -> 8N1)
+    p.emit(SW(5, 8, 0x0C))        # rxctrl = 1 (rxen=1)
+
+    # Transmit and receive back 3 bytes via loopback: 'H', 'I', '!'
+    for idx, ch in enumerate([ord("H"), ord("I"), ord("!")]):
+        # Poll txdata[31] (full) until 0 (sign bit >= 0)
+        lbl_txw = f"tx_wait_{idx}"
+        p.label(lbl_txw)
+        p.emit(LW(6, 8, 0x00))
+        p.emit_fn(lambda pc, L, lbl=lbl_txw: BLT(6, 0, L[lbl] - pc))
+        # Write byte
+        p.emit(ADDI(7, 0, ch))
+        p.emit(SW(7, 8, 0x00))
+        # Poll rxdata[31] (empty) until 0 (sign bit >= 0)
+        lbl_rxw = f"rx_wait_{idx}"
+        p.label(lbl_rxw)
+        p.emit(LW(6, 8, 0x04))
+        p.emit_fn(lambda pc, L, lbl=lbl_rxw: BLT(6, 0, L[lbl] - pc))
+        # Check received byte == ch
+        p.emit(ANDI(6, 6, 0xFF))
+        p.check_eq(6, ch, 32 + idx)
+
+    # Switch to 8N2 (txctrl = 3: txen=1, nstop=1) and loopback 0xA5
+    p.emit(ADDI(5, 0, 3))
+    p.emit(SW(5, 8, 0x08))
+    p.label("tx_wait_8n2")
+    p.emit(LW(6, 8, 0x00))
+    p.emit_fn(lambda pc, L: BLT(6, 0, L["tx_wait_8n2"] - pc))
+    p.emit(ADDI(7, 0, 0xA5))
+    p.emit(SW(7, 8, 0x00))
+    p.label("rx_wait_8n2")
+    p.emit(LW(6, 8, 0x04))
+    p.emit_fn(lambda pc, L: BLT(6, 0, L["rx_wait_8n2"] - pc))
+    p.emit(ANDI(6, 6, 0xFF))
+    p.check_eq(6, 0xA5, 35)
+
+    p.add_epilogue()
+    write_hex(OUT_DIR / "test_uart_loopback.hex", p.build())
+
+
+def gen_test_bubblesort_uart() -> None:
+    """SoC Integration: Bubble Sort [5,2,8,1,9] then print ASCII '12589' via SiFive UART."""
+    p = Program()
+    # Initialize array at 0x100
+    p.li(5, 0x0100)
+    for idx, val in enumerate([5, 2, 8, 1, 9]):
+        p.emit(ADDI(6, 0, val))
+        p.emit(SW(6, 5, idx * 4))
+
+    # Bubble sort
+    p.li(8, 0x0100)
+    p.emit(ADDI(9, 0, 5))
+    p.emit(ADD(18, 0, 0))
+    p.label("outer")
+    p.emit(ADDI(5, 9, -1))
+    p.emit_fn(lambda pc, L: BGE(18, 5, L["end_sort"] - pc))
+    p.emit(ADD(19, 0, 0))
+    p.label("inner")
+    p.emit(SUB(5, 9, 18))
+    p.emit(ADDI(5, 5, -1))
+    p.emit_fn(lambda pc, L: BGE(19, 5, L["end_inner"] - pc))
+    p.emit(SLLI(6, 19, 2))
+    p.emit(ADD(6, 8, 6))
+    p.emit(LW(7, 6, 0))
+    p.emit(LW(28, 6, 4))
+    p.emit_fn(lambda pc, L: BGE(28, 7, L["no_swap"] - pc))
+    p.emit(SW(28, 6, 0))
+    p.emit(SW(7, 6, 4))
+    p.label("no_swap")
+    p.emit(ADDI(19, 19, 1))
+    p.emit_fn(lambda pc, L: JAL(0, L["inner"] - pc))
+    p.label("end_inner")
+    p.emit(ADDI(18, 18, 1))
+    p.emit_fn(lambda pc, L: JAL(0, L["outer"] - pc))
+
+    # Configure SiFive UART (div=7 -> 8 clks/bit, txen=1, rxen=1) and send '0' + arr[i]
+    p.label("end_sort")
+    p.emit(LUI(20, 0x10000))      # UART_BASE
+    p.emit(ADDI(5, 0, 7))
+    p.emit(SW(5, 20, 0x18))       # div = 7
+    p.emit(ADDI(5, 0, 1))
+    p.emit(SW(5, 20, 0x08))       # txen = 1
+    p.emit(SW(5, 20, 0x0C))       # rxen = 1
+
+    # Transmit & verify via loopback each sorted digit as ASCII ('1','2','5','8','9')
+    for idx, exp_digit in enumerate([1, 2, 5, 8, 9]):
+        p.emit(LW(7, 8, idx * 4))
+        p.emit(ADDI(7, 7, 48))    # ASCII '0' + digit
+        lbl_tx = f"bs_tx_{idx}"
+        p.label(lbl_tx)
+        p.emit(LW(6, 20, 0x00))
+        p.emit_fn(lambda pc, L, lbl=lbl_tx: BLT(6, 0, L[lbl] - pc))
+        p.emit(SW(7, 20, 0x00))
+        lbl_rx = f"bs_rx_{idx}"
+        p.label(lbl_rx)
+        p.emit(LW(6, 20, 0x04))
+        p.emit_fn(lambda pc, L, lbl=lbl_rx: BLT(6, 0, L[lbl] - pc))
+        p.emit(ANDI(6, 6, 0xFF))
+        p.check_eq(6, 48 + exp_digit, 40 + idx)
+
+    p.add_epilogue()
+    write_hex(OUT_DIR / "test_bubblesort_uart.hex", p.build())
+
+
 if __name__ == "__main__":
     gen_test_rv32i_all()
     gen_test_hazards()
     gen_test_bubblesort()
-    print("Generated test_rv32i_all.hex, test_hazards.hex, test_bubblesort.hex")
+    gen_test_uart_loopback()
+    gen_test_bubblesort_uart()
+    print("Generated all 5 M1+M2 test .hex files")
